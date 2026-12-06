@@ -1,193 +1,135 @@
-# QuakeKube with automatic browser join
-
-This fork builds a dedicated ioquake3 server and a QuakeJS browser gateway. The browser joins automatically using the game parameters in the URL.
-
-Build from the repository root with `docker build -t quake-kube:local .`. The Dockerfile pins the engine source and its checksum, regenerates the browser assets, and runs the Go tests. Use the resulting image for both `q3 server` and `q3 content`. Supply game data separately.
-
-The content service reads maps from disk. Install maps on the volume and restart the content service to refresh its manifest. HTTP map uploads are disabled.
-
-## Original upstream documentation
-
-The instructions below describe the archived Critical Stack project. Its published images and example manifests do not include this fork's changes.
-
 # QuakeKube
 
-QuakeKube is a Kubernetes-ified version of [QuakeJS](https://github.com/inolen/quakejs) that runs a dedicated [Quake 3](https://en.wikipedia.org/wiki/Quake_III_Arena) server in a Kubernetes Deployment, and then allow clients to connect via QuakeJS in the browser.
+Host a Quake III Arena match that players can join by opening a link. [QuakeJS](https://github.com/inolen/quakejs) runs in the browser, and a native [ioquake3](https://github.com/ioquake/ioq3) dedicated server runs the match. One Docker image supplies both the game server and the content service.
 
-## Quick start
+This fork updates the [original QuakeKube project](https://github.com/criticalstack/quake-kube), which Critical Stack archived in 2021.
 
-### With an existing K8s cluster
+## What changed in this fork?
 
-Deploy the example manifest:
+- **Automatic join.** The browser connects as soon as the client loads. A link can also set the player's name, so players can skip the join form.
+- **Updated server.** The image builds ioquake3 from [commit `52088b9e`](https://github.com/ioquake/ioq3/commit/52088b9eae247d8e321c8dc1fb49a879652854f9) from November 2026 and runs on Alpine Linux 3.24.4.
+- **Updated Go dependencies.** The browser gateway includes the [Gorilla WebSocket masking fix](https://pkg.go.dev/vuln/GO-2026-6278).
+- **Read-only map hosting.** Administrators install maps on disk. The content service has no HTTP upload endpoint and can run with a read-only asset mount.
 
-```shell
-$ kubectl apply -f https://raw.githubusercontent.com/criticalstack/quake-kube/master/example.yaml
+The [Dockerfile](Dockerfile) pins the base images by digest, checks the engine archive against a SHA-256 checksum, and verifies the Go modules. It regenerates the embedded browser files and runs `go test ./...` before compiling the gateway. The tests cover parts of the content and server configuration code.
+
+## Run a local match with Docker
+
+You need Docker with Linux containers, a POSIX shell, and the two Quake III demo distribution files listed below. The image does not include game data. Use files you have permission to serve.
+
+### 1. Build the image
+
+Run these commands from the repository root. Keep the same shell open for the remaining steps.
+
+```sh
+docker build -t quake-kube:local .
+Q3_HOME="$(mktemp -d)"
+mkdir "$Q3_HOME/assets" "$Q3_HOME/game"
+printf 'Copy the two installers into %s/assets\n' "$Q3_HOME"
 ```
 
+Copy these files into the printed directory. Keep their original names and leave them packed.
 
-### Without an existing K8s cluster
-
-Start an instance of Kubernetes locally using [cinder](https://docs.crit.sh/cinder-guide/what-is-cinder.html) (or [kind](https://kind.sigs.k8s.io/)):
-
-```shell
-$ cinder create cluster
+```text
+assets/
+  linuxq3ademo-1.11-6.x86.gz.sh
+  linuxq3apoint-1.32b-3.x86.run
 ```
 
-Deploy the example manifest:
+### 2. Configure the match and serve the files
 
-```shell
-$ kubectl apply -f example.yaml
-```
+This example starts a free-for-all on The Longest Yard. Bots fill empty slots until there are two players. An empty `server.password` disables remote console access for this local match.
 
-Finally, navigate to `http://$(cinder get ip):30001` in the browser.
-
-## How it works
-
-QuakeKube makes use of [ioquake](https://www.ioquake.org) for the Quake 3 dedicated server, and [QuakeJS](https://github.com/inolen/quakejs), a port of ioquake to javascript using [Emscripten](http://github.com/kripken/emscripten), to provide an in-browser game client.
-
-### Networking
-
-The client/server protocol of Quake 3 uses UDP to synchronize game state. Browsers do not natively support sending UDP packets so QuakeJS wraps the client and dedicated server net code in websockets, allowing the browser-based clients to send messages and enable multiplayer for other clients. This ends up preventing the browser client from using any other Quake 3 dedicated server. In order to use other Quake 3 dedicated servers, a proxy handles websocket traffic coming from browser clients and translates that into UDP to the backend. This gives the flexibility of being able to talk to other existing Quake 3 servers, but also allows using ioquake (instead of the javascript translation of it), which uses *considerably* less CPU and memory.
-
-QuakeKube also uses a cool trick with [cmux](https://github.com/cockroachdb/cmux) to multiplex the client and websocket traffic into the same connection. Having all the traffic go through the same address makes routing a client to its backend much easier (since it can just use its `document.location.host`).
-
-### Quake 3 demo EULA
-
-The Quake 3 dedicated server requires an End-User License Agreement be agreed to by the user before distributing the Quake 3 demo files that are used (maps, textures, etc). To ensure that the installer is aware of, and agrees to, this EULA, the flag `--agree-eula` must be passed to `q3 server` at runtime. This flag is not set by default in the container image and is therefore required for the dedicated server to pass the prompt for EULA. The [example.yaml](example.yaml) manifest demonstrates usage of this flag to agree to the EULA.
-
-## Configuration
-
-The server and maps are configured via ConfigMap that is mounted to the container:
-
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: quake3-server-config
-data:
-  config.yaml: |
+```sh
+cat > "$Q3_HOME/config.yaml" <<'YAML'
+server:
+  hostname: "QuakeKube"
+  password: ""
+bot:
+  minPlayers: 2
+maps:
+  - name: q3dm17
+    type: FreeForAll
     fragLimit: 25
     timeLimit: 15m
-    game:
-      motd: "Welcome to Critical Stack"
-      type: FreeForAll
-      forceRespawn: false
-      inactivity: 10m
-      quadFactor: 3
-      weaponRespawn: 3
-    server:
-      hostname: "quakekube"
-      maxClients: 12
-      password: "changeme"
-    maps:
-    - name: q3dm7
-      type: FreeForAll
-    - name: q3dm17
-      type: FreeForAll
-    - name: q3wctf1
-      type: CaptureTheFlag
-      captureLimit: 8
-    - name: q3tourney2
-      type: Tournament
-    - name: q3wctf3
-      type: CaptureTheFlag
-      captureLimit: 8
-    - name: ztn3tourney1
-      type: Tournament
+YAML
+
+docker network create quake-local
+docker run -d --rm --name quake-content --network quake-local \
+  -v "$Q3_HOME/assets:/assets:ro" \
+  quake-kube:local content --assets-dir=/assets
 ```
 
-The time limit and frag limit can be specified with each map (it will change it for subsequent maps in the list):
+### 3. Start the game and join
 
-```yaml
-- name: q3dm17
-  type: FreeForAll
-  fragLimit: 30
-  timeLimit: 30
+Read the [Quake III demo license](internal/quake/server/eula.go) first. Run the following command with `--agree-eula` only if you accept the terms.
+
+```sh
+docker run -d --rm --name quake-game --network quake-local \
+  -p 127.0.0.1:8080:8080 \
+  -v "$Q3_HOME/game:/game" \
+  -v "$Q3_HOME/config.yaml:/config.yaml:ro" \
+  quake-kube:local server --agree-eula \
+  --config=/config.yaml --assets-dir=/game \
+  --content-server=http://quake-content:9090 \
+  --server-addr=127.0.0.1:27960
 ```
 
-Capture limit for CTF maps can also be configured:
+On first launch, the server downloads the two installers from the content service, extracts the game packs into its writable directory, and generates `baseq3/server.cfg`.
 
-```yaml
-- name: q3wctf3
-  type: CaptureTheFlag
-  captureLimit: 8
+Open [localhost:8080](http://localhost:8080/) to play, or [join as Ranger](http://localhost:8080/?set%20name%20Ranger). The first visit also downloads game data to the browser.
+
+If the page is still starting, check `docker logs quake-game`. The [server info endpoint](http://localhost:8080/info) shows the current map once the engine responds.
+
+### Stop the match
+
+```sh
+docker stop quake-game quake-content
+docker network rm quake-local
 ```
 
-Any commands not captured by the config yaml can be specified in the `commands` section:
+Docker removes the containers when they stop. The configuration and extracted files remain under `$Q3_HOME`. For a permanent installation, use a persistent directory in place of the temporary one.
 
-```yaml
-commands:
-- seta g_inactivity 600
-- seta sv_timeout 120
-```
+## Configure your server
 
-### Add bots
+The [sample configuration](config.yaml) shows map rotation, match limits, and bots. Adjust the map list to match your installed files. Replace the sample's default remote console password before exposing a server.
 
-Bots can be added individually to map rotations using the `commands` section of the config:
+| Setting | Purpose |
+| --- | --- |
+| `game.password` | Password required to join the match |
+| `server.password` | Remote console (RCON) password for administration |
+| `server.maxClients` | Maximum number of connected players |
+| `bot.minPlayers` | Target player count, including bots |
+| `maps` | Ordered rotation with optional per-map limits |
 
-```yaml
-commands:
-  - addbot crash 1
-  - addbot sarge 2
-```
+Keep credentials out of join links. URLs can appear in browser history and access logs.
 
-The `addbot` server command requires the name of the bot and skill level (crash and sarge are a couple of the built-in bots).
+### Add a custom map
 
-Another way to add bots is by setting a minimum number of players to allow the server to add bots up to a certain value (removed when human players join):
+1. Stop both containers. Copy the same `.pk3` file into `assets/baseq3/` and `game/baseq3/` under your data directory. Create the directories if needed. The browser downloads from the first copy, and the engine loads the second.
+2. Add the map's internal BSP name, without the extension, to `maps` in your configuration.
+3. Run both `docker run` commands again. The content service builds its file list on the first manifest request and caches it until restart.
 
-```yaml
-bot:
-  minPlayers: 8
-game:
-  singlePlayerSkill: 2
-```
+## Networking and Kubernetes
 
-`singlePlayerSkill` can be used to set the skill level of the automatically added bots (2 is the default skill level).
+The browser uses one address for HTTP downloads and WebSocket traffic. The gateway forwards game packets to ioquake3 over UDP and proxies asset requests to the content service.
 
-### Setting a password
+| Process | Default port | Role |
+| --- | --- | --- |
+| Browser gateway | TCP 8080 | Game page, WebSocket, assets, `/info`, `/status`, and `/metrics` |
+| Content service | TCP 9090 | Internal file catalog and downloads |
+| Dedicated engine | UDP 27960 | Game traffic from the gateway |
 
-A password should be set for the server to allow remote administration and is found in the server configuration settings:
+The Docker example binds the browser port to localhost. For remote players, put the gateway behind an HTTPS reverse proxy that supports WebSocket upgrades. Browser players only need the gateway. Restrict access to monitoring endpoints as appropriate.
 
-```yaml
-server:
-  password: "changeme"
-```
+Use [example.yaml](example.yaml) as a reference for the two-container Pod. It still points to the original image and an external content source. Before deploying this fork:
 
-This will allow clients to use `\rcon changeme <cmd>` to remotely administrate the server. To create a password that must be provided by clients to connect:
+- Publish your built image to a registry your cluster can reach and use it for both containers.
+- Replace the seed URL with a populated, read-only content volume. Give the game container a separate writable directory and set `--assets-dir` explicitly for each container.
+- In a shared Pod, use `--content-server=http://127.0.0.1:9090`. Mount your configuration, review the license flag, and expose the gateway on TCP 8080.
 
-```yaml
-game:
-  password: "letmein"
-```
+## Credits and licensing
 
-This will add an additional dialog to the in-browser client to accept the password. It will only appear if the server indicates it needs a password.
+QuakeKube builds on [Critical Stack's original project](https://github.com/criticalstack/quake-kube), [QuakeJS](https://github.com/inolen/quakejs), and [ioquake3](https://github.com/ioquake/ioq3). The original project also drew on [begleysm/quakejs](https://github.com/begleysm/quakejs) for browser assets and setup guidance.
 
-### Add custom maps
-
-The content server hosts a small upload app to allow uploading `pk3` or `zip` files containing maps. The content server in the [example.yaml](example.yaml) shares a volume with the game server, effectively "side-loading" the map content, however, in the future the game server will introspect into the maps and make sure that it can fulfill the users map configuration before starting.
-
-### Development
-
-The easiest way to develop quake-kube is building the binary locally with `make` and running it directly. This only requires that you have the `ioq3ded` binary in your path:
-
-```shell
-$ bin/q3 server -c config.yaml --assets-dir $HOME/.q3a --agree-eula
-```
-
-### Multi-platform images
-
-Container images are being cross-compiled with [Docker Buildx](https://docs.docker.com/buildx/working-with-buildx/) so it can run on hardware with different architectures and operating systems. Currently, it is building for `linux/amd64` and `linux/arm64`. While not specifically compiling to the macOS platform (`darwin/amd64`) QuakeKube should also work on macOS and maybe even Windows. This is due to the fact that they both use a linux VM to provide container support.
-
-Docker Buildx uses [QEMU](https://www.qemu.org/) to virtualize non-native platforms, which has unfortunately had long-running issues running the Go compiler:
-
-* [golang/go#24656](https://github.com/golang/go/issues/24656)
-* [https://bugs.launchpad.net/qemu/+bug/1696773](https://bugs.launchpad.net/qemu/+bug/1696773)
-
-This issue is circumvented by ensuring that the Go compiler does not run across multiple hardware threads, which is why the affinity is being limited in the Dockerfile.
-
-## Credits
-
-* [inolen/quakejs](https://github.com/inolen/quakejs) - The really awesome QuakeJS project that makes this possible.
-* [ioquake/ioq3](https://github.com/ioquake/ioq3) - The community supported version of Quake 3 used by QuakeJS. It is licensed under the GPLv2.
-* [begleysm/quakejs](https://github.com/begleysm/quakejs) - Information in the README.md (very helpful) was used as a guide, as well as, some forked assets of this project (which came from quakejs-web originally) were used.
-* [joz3d.net](http://www.joz3d.net/html/q3console.html) - Useful information about configuration values.
+See the [repository license](LICENSE). The engine, browser client, and Quake III game data have their own licensing terms.
