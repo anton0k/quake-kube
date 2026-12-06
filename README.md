@@ -1,6 +1,6 @@
 # QuakeKube
 
-Host a Quake III Arena match that players can join by opening a link. [QuakeJS](https://github.com/inolen/quakejs) runs in the browser, and a native [ioquake3](https://github.com/ioquake/ioq3) dedicated server runs the match. One Docker image supplies both the game server and the content service.
+Host a Quake III Arena match for browser players and compatible native clients. [QuakeJS](https://github.com/inolen/quakejs) runs in the browser, and a native [ioquake3](https://github.com/ioquake/ioq3) dedicated server runs the match. One Docker image supplies both the game server and the content service.
 
 This fork updates the [original QuakeKube project](https://github.com/criticalstack/quake-kube), which Critical Stack archived in 2021.
 
@@ -56,6 +56,7 @@ YAML
 
 docker network create quake-local
 docker run -d --rm --name quake-content --network quake-local \
+  -p 127.0.0.1:9090:9090/tcp \
   -v "$Q3_HOME/assets:/assets:ro" \
   quake-kube:local content --assets-dir=/assets
 ```
@@ -66,18 +67,21 @@ Read the [Quake III demo license](internal/quake/server/eula.go) first. Run the 
 
 ```sh
 docker run -d --rm --name quake-game --network quake-local \
-  -p 127.0.0.1:8080:8080 \
+  -p 127.0.0.1:8080:8080/tcp \
+  -p 127.0.0.1:27960:27960/udp \
   -v "$Q3_HOME/game:/game" \
   -v "$Q3_HOME/config.yaml:/config.yaml:ro" \
   quake-kube:local server --agree-eula \
   --config=/config.yaml --assets-dir=/game \
   --content-server=http://quake-content:9090 \
-  --server-addr=127.0.0.1:27960
+  --server-addr=0.0.0.0:27960
 ```
 
 On first launch, the server downloads the two installers from the content service, extracts the game packs into its writable directory, and generates `baseq3/server.cfg`.
 
 Open [localhost:8080](http://localhost:8080/) to play, or [join as Ranger](http://localhost:8080/?set%20name%20Ranger). The first visit also downloads game data to the browser.
+
+For a local native client, open the game console and enter `/connect 127.0.0.1:27960`. The [content manifest](http://localhost:9090/assets/manifest.json) lists the files served to browsers. Native clients need compatible game data and the selected map installed locally.
 
 If the page is still starting, check `docker logs quake-game`. The [server info endpoint](http://localhost:8080/info) shows the current map once the engine responds.
 
@@ -92,7 +96,7 @@ Docker removes the containers when they stop. The configuration and extracted fi
 
 ## Configure your server
 
-The [sample configuration](config.yaml) shows map rotation, match limits, and bots. Adjust the map list to match your installed files. Replace the sample's default remote console password before exposing a server.
+The [sample configuration](config.yaml) shows map rotation, match limits, and bots. Adjust the map list to match your installed files. The example leaves remote administration disabled. To enable it, supply a strong password through a private configuration file.
 
 | Setting | Purpose |
 | --- | --- |
@@ -104,29 +108,57 @@ The [sample configuration](config.yaml) shows map rotation, match limits, and bo
 
 Keep credentials out of join links. URLs can appear in browser history and access logs.
 
-### Add a custom map
+### Add a custom map with Docker
 
 1. Stop both containers. Copy the same `.pk3` file into `assets/baseq3/` and `game/baseq3/` under your data directory. Create the directories if needed. The browser downloads from the first copy, and the engine loads the second.
 2. Add the map's internal BSP name, without the extension, to `maps` in your configuration.
 3. Run both `docker run` commands again. The content service builds its file list on the first manifest request and caches it until restart.
 
-## Networking and Kubernetes
+## Deploy on Kubernetes
 
-The browser uses one address for HTTP downloads and WebSocket traffic. The gateway forwards game packets to ioquake3 over UDP and proxies asset requests to the content service.
+[example.yaml](example.yaml) runs one match per Pod. The two containers share a network. The browser gateway forwards WebSocket packets to the same UDP engine that native clients reach directly. The content service serves the file catalog and game downloads.
 
-| Process | Default port | Role |
-| --- | --- | --- |
-| Browser gateway | TCP 8080 | Game page, WebSocket, assets, `/info`, `/status`, and `/metrics` |
-| Content service | TCP 9090 | Internal file catalog and downloads |
-| Dedicated engine | UDP 27960 | Game traffic from the gateway |
+### Prepare the deployment
 
-The Docker example binds the browser port to localhost. For remote players, put the gateway behind an HTTPS reverse proxy that supports WebSocket upgrades. Browser players only need the gateway. Restrict access to monitoring endpoints as appropriate.
+1. **Make the image available.** Build it as shown above. For a local cluster, load `quake-kube:local` into each eligible node's container runtime. For example, use `kind load docker-image quake-kube:local` with the default kind cluster. For other clusters, push the image to your registry and replace both image references in the manifest, preferably with a digest.
+2. **Supply the game files.** Create and populate a PersistentVolumeClaim named `quake-assets` in the deployment namespace. Place the two packed installers listed above at the volume root. Put optional custom map packs in `baseq3/*.pk3`. The containers run as UID and GID 10001 and need read access. Keep private files off this volume.
+3. **Review the configuration and license.** The ConfigMap contains a copy of [config.yaml](config.yaml). Edit the embedded copy to change the rotation. The example starts on `q3dm17` and rotates to `q3dm7`. Read the [demo license](internal/quake/server/eula.go). If you accept it, uncomment `- --agree-eula` in the server arguments. The server exits while this flag is absent.
+4. **Check access.** The Service requests the three NodePorts below. Make sure they are available. Limit access with your network firewall. For public browser access, use an HTTPS reverse proxy with WebSocket support and restrict monitoring endpoints such as `/metrics`.
 
-Use [example.yaml](example.yaml) as a reference for the two-container Pod. It still points to the original image and an external content source. Before deploying this fork:
+Apply the manifest in the namespace containing the claim:
 
-- Publish your built image to a registry your cluster can reach and use it for both containers.
-- Replace the seed URL with a populated, read-only content volume. Give the game container a separate writable directory and set `--assets-dir` explicitly for each container.
-- In a shared Pod, use `--content-server=http://127.0.0.1:9090`. Mount your configuration, review the license flag, and expose the gateway on TCP 8080.
+```sh
+kubectl apply -f example.yaml
+kubectl rollout status deployment/quake
+kubectl get service quake
+```
+
+The server readiness probe checks `/info`, which queries the engine. If startup fails, inspect `kubectl logs deployment/quake -c server` and `kubectl logs deployment/quake -c content-server`.
+
+### Join the same match
+
+Replace `NODE_IP` with a reachable Kubernetes node address. Local clusters running inside a VM or container may need additional port mappings. Preserve UDP when forwarding the game port.
+
+| Access | NodePort | Pod port | How to connect |
+| --- | --- | --- | --- |
+| Browser and WebSocket | 30001/TCP | 8080/TCP | Open `http://NODE_IP:30001/` |
+| Direct content downloads | 30002/TCP | 9090/TCP | Inspect `http://NODE_IP:30002/assets/manifest.json` |
+| Native Quake client | 30003/UDP | 27960/UDP | Enter `/connect NODE_IP:30003` in the game console |
+
+The browser can fetch assets through the gateway on port 30001. Port 30002 also exposes the content service directly. Opening that port does not configure automatic downloads for native clients. Use a compatible client and matching game packs, including custom maps.
+
+### Storage and updates
+
+Both containers mount the claim read-only. At startup the server copies optional map packs into its writable game directory and extracts the demo files there. Kubernetes discards that directory when the Pod is replaced. Keep the original installers and custom maps on the claim.
+
+After changing files on the claim, restart the Deployment to refresh the catalog and game files. For a new map, also update the ConfigMap rotation and reapply the manifest. Replacing the single Pod interrupts the match.
+
+```sh
+kubectl rollout restart deployment/quake
+kubectl rollout status deployment/quake
+```
+
+The example sets CPU and memory limits for a small match. Adjust them for larger packs or more players. Store any administrative credentials in a privately mounted configuration, such as a Kubernetes Secret.
 
 ## Credits and licensing
 

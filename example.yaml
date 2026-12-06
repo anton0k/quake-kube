@@ -1,57 +1,164 @@
+# Before applying, prepare the quake-assets claim, select your image in both
+# containers and review the demo license flag. See README.md for setup.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quake3-server-config
+data:
+  config.yaml: |
+    fragLimit: 25
+    timeLimit: 15m
+    server:
+      hostname: "QuakeKube"
+      maxClients: 12
+      password: ""  # Keep remote console (RCON) access disabled.
+    game:
+      motd: "Welcome to QuakeKube"
+      type: FreeForAll
+      password: ""  # Optional player password
+      singlePlayerSkill: 2
+    bot:
+      minPlayers: 2
+    maps:
+      - name: q3dm17
+        type: FreeForAll
+      - name: q3dm7
+        type: FreeForAll
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: quake
 spec:
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       run: quake
-  replicas: 1
   template:
     metadata:
       labels:
         run: quake
       annotations:
-        prometheus.io/scrape: 'true'
-        prometheus.io/port: '8080'
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
-      - command:
-        - q3
-        - server
-        - --config=/config/config.yaml
-        - --content-server=http://127.0.0.1:9090
-        - --agree-eula
-        image: docker.io/criticalstack/quake:latest
-        name: server
-        ports:
-        - containerPort: 8080
-        readinessProbe:
-          tcpSocket:
-            port: 8080
-          initialDelaySeconds: 15
-          periodSeconds: 5
-        volumeMounts:
-        - name: quake3-server-config
-          mountPath: /config
-        - name: quake3-content
-          mountPath: /assets
-      - command:
-        - q3
-        - content
-        - --seed-content-url=http://content.quakejs.com
-        image: docker.io/criticalstack/quake:latest
-        name: content-server
-        ports:
-        - containerPort: 9090
-        volumeMounts:
-        - name: quake3-content
-          mountPath: /assets
+        - name: server
+          image: quake-kube:local
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: HOME
+              value: /game
+          # Stage optional map packs at their original paths. Leave the two
+          # installers to q3 server, which extracts them on first download.
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              mkdir -p /game/baseq3
+              for pack in /assets/baseq3/*.pk3; do
+                [ -f "$pack" ] || continue
+                cp "$pack" /game/baseq3/
+              done
+              exec q3 "$@"
+            - quake
+          args:
+            - server
+            # Uncomment only after accepting the Quake III demo license.
+            # - --agree-eula
+            - --config=/config/config.yaml
+            - --assets-dir=/game
+            - --content-server=http://127.0.0.1:9090
+            - --server-addr=0.0.0.0:27960
+          ports:
+            - name: browser
+              containerPort: 8080
+              protocol: TCP
+            - name: game
+              containerPort: 27960
+              protocol: UDP
+          readinessProbe:
+            httpGet:
+              path: /info
+              port: browser
+            timeoutSeconds: 6
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: content
+              mountPath: /assets
+              readOnly: true
+            - name: game
+              mountPath: /game
+            - name: tmp
+              mountPath: /tmp
+        - name: content-server
+          image: quake-kube:local
+          imagePullPolicy: IfNotPresent
+          args:
+            - content
+            - --assets-dir=/assets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: content
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /assets/manifest.json
+              port: content
+            timeoutSeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: content
+              mountPath: /assets
+              readOnly: true
       volumes:
-        - name: quake3-server-config
+        - name: config
           configMap:
             name: quake3-server-config
-        - name: quake3-content
+        - name: content
+          persistentVolumeClaim:
+            claimName: quake-assets
+            readOnly: true
+        - name: game
+          emptyDir: {}
+        - name: tmp
           emptyDir: {}
 ---
 apiVersion: v1
@@ -63,55 +170,18 @@ spec:
   selector:
     run: quake
   ports:
-    - port: 8080
-      targetPort: 8080
+    - name: client
+      protocol: TCP
+      port: 8080
+      targetPort: browser
       nodePort: 30001
-      name: client
-    - port: 27960
-      targetPort: 27960
-      nodePort: 30003
-      name: server
-    - port: 9090
-      targetPort: 9090
+    - name: content
+      protocol: TCP
+      port: 9090
+      targetPort: content
       nodePort: 30002
-      name: content
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: quake3-server-config
-data:
-  config.yaml: |
-    fragLimit: 25
-    timeLimit: 15m
-    bot:
-      minPlayers: 3
-    game:
-      motd: "Welcome to Critical Stack"
-      type: FreeForAll
-      forceRespawn: false
-      inactivity: 10m
-      quadFactor: 3
-      weaponRespawn: 3
-    server:
-      hostname: "quakekube"
-      maxClients: 12
-      password: "changeme"
-    commands:
-      - addbot sarge 2
-    maps:
-    - name: q3dm7
-      type: FreeForAll
-      timeLimit: 10m
-    - name: q3dm17
-      type: FreeForAll
-    - name: q3wctf1
-      type: CaptureTheFlag
-      captureLimit: 8
-    - name: q3tourney2
-      type: Tournament
-    - name: q3wctf3
-      type: CaptureTheFlag
-      captureLimit: 8
-    - name: ztn3tourney1
-      type: Tournament
+    - name: server
+      protocol: UDP
+      port: 27960
+      targetPort: game
+      nodePort: 30003
