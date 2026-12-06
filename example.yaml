@@ -1,5 +1,5 @@
-# Before applying, prepare the quake-assets claim, select your image in both
-# containers and review the demo license flag. See README.md for setup.
+# Review the license before applying. The init container downloads the demo.
+# See README.md for storage and image setup.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -52,6 +52,27 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: download-assets
+          image: quake-kube:local
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/download-assets"]
+          args: ["/assets"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 16Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          volumeMounts:
+            - name: content
+              mountPath: /assets
       containers:
         - name: server
           image: quake-kube:local
@@ -155,7 +176,6 @@ spec:
         - name: content
           persistentVolumeClaim:
             claimName: quake-assets
-            readOnly: true
         - name: game
           emptyDir: {}
         - name: tmp

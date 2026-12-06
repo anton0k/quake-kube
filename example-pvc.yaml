@@ -1,0 +1,12 @@
+# Optional for clusters with a default StorageClass. Reuse an existing
+# quake-assets claim instead if it already holds your game files.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: quake-assets
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
