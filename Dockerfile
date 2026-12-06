@@ -1,29 +1,34 @@
-FROM golang:1.13 as builder
+FROM golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586 AS builder
 
 WORKDIR /workspace
-COPY go.mod go.mod
-COPY go.sum go.sum
-ARG GOPROXY
-ARG GOSUMDB
-RUN go mod download
+ENV CGO_ENABLED=0 GOOS=linux GOMAXPROCS=2
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+COPY cmd/ cmd/
+COPY internal/ internal/
+COPY public/ public/
+COPY tools/ tools/
+RUN go run -mod=readonly ./tools/genstatic.go public public \
+    && go test -mod=readonly ./... \
+    && go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" -o /out/q3 ./cmd/q3
 
-COPY cmd cmd/
-COPY internal internal/
-COPY public public/
+FROM alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b AS engine
+ARG IOQ3_COMMIT=52088b9eae247d8e321c8dc1fb49a879652854f9
+ARG IOQ3_SOURCE_SHA256=865d50e632a4d30366c465da96cfcf9067fe2d2abca6496f51b000197378bf85
+RUN apk add --no-cache build-base cmake ca-certificates
+WORKDIR /src
+RUN wget -O /tmp/ioq3.tar.gz "https://codeload.github.com/ioquake/ioq3/tar.gz/${IOQ3_COMMIT}" \
+    && echo "${IOQ3_SOURCE_SHA256}  /tmp/ioq3.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/ioq3.tar.gz --strip-components=1 -C /src
+RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_STANDALONE=ON -DBUILD_CLIENT=OFF -DBUILD_SERVER=ON \
+        -DBUILD_GAME_LIBRARIES=OFF -DBUILD_GAME_QVMS=OFF \
+        -DBUILD_RENDERER_OPENGL1=OFF -DBUILD_RENDERER_OPENGL2=OFF \
+    && cmake --build /build --parallel 2 --target ioq3ded \
+    && find /build -type f -name 'ioq3ded*' -perm -111 -exec cp {} /usr/local/bin/ioq3ded ';' \
+    && test -x /usr/local/bin/ioq3ded
 
-RUN CGO_ENABLED=0 GOOS=linux GO111MODULE=on taskset -c 1 /usr/local/go/bin/go build -a -o q3 ./cmd/q3
-
-FROM alpine:3.12 as quake-n-bake
-
-RUN apk add --no-cache git gcc make libc-dev
-RUN git clone https://github.com/ioquake/ioq3
-RUN cd /ioq3 && make BUILD_MISSIONPACK=0 BUILD_BASEGAME=0 BUILD_CLIENT=0 BUILD_SERVER=1 BUILD_GAME_SO=0 BUILD_GAME_QVM=0 BUILD_RENDERER_OPENGL2=0 BUILD_STANDALONE=1
-RUN cp /ioq3/build/release-linux-$(uname -m)/ioq3ded.$(uname -m) /usr/local/bin/ioq3ded
-
-FROM alpine:3.12
-
-COPY --from=builder /workspace/q3 /usr/local/bin
-COPY --from=quake-n-bake /usr/local/bin/ioq3ded /usr/local/bin
-COPY --from=quake-n-bake /lib/ld-musl-*.so.1 /lib
-
+FROM alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b
+COPY --from=builder /out/q3 /usr/local/bin/q3
+COPY --from=engine /usr/local/bin/ioq3ded /usr/local/bin/ioq3ded
 ENTRYPOINT ["/usr/local/bin/q3"]

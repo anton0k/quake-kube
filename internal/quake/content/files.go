@@ -48,7 +48,7 @@ func walk(root string, walkFn filepath.WalkFunc, exts ...string) error {
 		if !hasExts(path, exts...) {
 			return nil
 		}
-		if info.IsDir() {
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		return walkFn(path, info, err)

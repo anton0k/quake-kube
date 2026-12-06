@@ -1,6 +1,14 @@
-# Due to changes in the priorities, this project is currently not being supported. The project is archived as of 11/17/21 and will be available in a read-only state. Please note, since archival, the project is not maintained or reviewed. #
+# QuakeKube with automatic browser join
 
-![Build Status](https://github.com/criticalstack/quake-kube/workflows/Push%20Image/badge.svg)
+This fork builds a dedicated ioquake3 server and a QuakeJS browser gateway. The browser joins automatically using the game parameters in the URL.
+
+Build from the repository root with `docker build -t quake-kube:local .`. The Dockerfile pins the engine source and its checksum, regenerates the browser assets, and runs the Go tests. Use the resulting image for both `q3 server` and `q3 content`. Supply game data separately.
+
+The content service reads maps from disk. Install maps on the volume and restart the content service to refresh its manifest. HTTP map uploads are disabled.
+
+## Original upstream documentation
+
+The instructions below describe the archived Critical Stack project. Its published images and example manifests do not include this fork's changes.
 
 # QuakeKube
 

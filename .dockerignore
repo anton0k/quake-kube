@@ -1,3 +1,4 @@
 bin
 chart
-tools
+.git
+public/index_old.html
